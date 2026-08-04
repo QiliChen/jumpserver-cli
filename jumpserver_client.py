@@ -861,10 +861,6 @@ def main() -> None:
             ]
             print(json.dumps(rows, ensure_ascii=False, indent=2))
             return
-        url, token = client.connection_url(
-            asset_id,
-            args.system_user_id.strip(),
-        )
         if urlparse(client.base_url).scheme != "https":
             print(
                 "警告：当前 JumpServer 使用 HTTP，连接令牌会明文传输。",
@@ -874,14 +870,25 @@ def main() -> None:
             parsed = urlparse(client.base_url)
             websocket_scheme = "wss" if parsed.scheme == "https" else "ws"
             base_path = parsed.path.rstrip("/")
-            token_id = quote(str(token["id"]), safe="")
-            websocket_url = (
-                f"{websocket_scheme}://{parsed.netloc}{base_path}"
-                f"/koko/ws/token/?target_id={token_id}"
-            )
+
+            def create_websocket_url() -> str:
+                _, token = client.connection_url(
+                    asset_id,
+                    args.system_user_id.strip(),
+                )
+                token_id = quote(str(token["id"]), safe="")
+                return (
+                    f"{websocket_scheme}://{parsed.netloc}{base_path}"
+                    f"/koko/ws/token/?target_id={token_id}"
+                )
+
             raise SystemExit(
-                run_terminal(websocket_url, args.remote_command)
+                run_terminal(create_websocket_url, args.remote_command)
             )
+        url, token = client.connection_url(
+            asset_id,
+            args.system_user_id.strip(),
+        )
         print(url)
         print(
             f"有效期约 {int(token.get('expire_time') or 0)} 秒；"

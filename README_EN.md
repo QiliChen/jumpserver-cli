@@ -117,6 +117,11 @@ jms shell \
   --exec 'whoami; hostname'
 ```
 
+Press `q`, `Esc`, or `Ctrl-C` to cancel while an interactive connection is
+being established, including while waiting for the target server's shell
+prompt. When the session ends, the interactive menu preserves the current
+terminal output until you confirm returning to the main menu.
+
 ### File Management
 
 The server menu provides:

@@ -302,21 +302,26 @@ def open_asset_shell(
     asset_id: str,
     system_user_id: str,
 ) -> None:
-    token = client.create_connection_token(
-        system_user_id,
-        asset_id=asset_id,
-    )
     parsed = urlparse(client.base_url)
     websocket_scheme = "wss" if parsed.scheme == "https" else "ws"
     base_path = parsed.path.rstrip("/")
-    token_id = quote(str(token["id"]), safe="")
-    websocket_url = (
-        f"{websocket_scheme}://{parsed.netloc}{base_path}"
-        f"/koko/ws/token/?target_id={token_id}"
-    )
+
+    def create_websocket_url() -> str:
+        token = client.create_connection_token(
+            system_user_id,
+            asset_id=asset_id,
+        )
+        token_id = quote(str(token["id"]), safe="")
+        return (
+            f"{websocket_scheme}://{parsed.netloc}{base_path}"
+            f"/koko/ws/token/?target_id={token_id}"
+        )
+
     if parsed.scheme != "https":
         print("警告：当前 JumpServer 使用 HTTP，终端流量未加密。")
-    run_terminal(websocket_url)
+    exit_code = run_terminal(create_websocket_url)
+    if exit_code != 130:
+        pause()
 
 
 def open_web_file_manager(client: Any, asset_id: str) -> None:

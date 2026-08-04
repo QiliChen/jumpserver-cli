@@ -4,6 +4,8 @@ import base64
 import hashlib
 import json
 import os
+import queue
+import re
 import select
 import shutil
 import socket
@@ -11,11 +13,23 @@ import ssl
 import struct
 import sys
 import termios
-import tty
+import threading
+from collections.abc import Callable
 from urllib.parse import urlparse
 
 
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+ANSI_SEQUENCE = re.compile(
+    rb"\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~])"
+)
+SHELL_PROMPT_ENDINGS = (
+    b"$",
+    b"#",
+    b"%",
+    b">",
+    "➜".encode(),
+    "❯".encode(),
+)
 
 
 class WebSocketError(RuntimeError):
@@ -32,17 +46,20 @@ class WebSocketConnection:
             (parsed.hostname, port),
             timeout=20,
         )
-        if parsed.scheme == "wss":
-            context = ssl.create_default_context()
-            self.socket = context.wrap_socket(
-                raw_socket,
-                server_hostname=parsed.hostname,
-            )
-        else:
-            self.socket = raw_socket
-        self._buffer = bytearray()
-        self._handshake(parsed)
-        self.socket.settimeout(None)
+        self.socket = raw_socket
+        try:
+            if parsed.scheme == "wss":
+                context = ssl.create_default_context()
+                self.socket = context.wrap_socket(
+                    raw_socket,
+                    server_hostname=parsed.hostname,
+                )
+            self._buffer = bytearray()
+            self._handshake(parsed)
+            self.socket.settimeout(None)
+        except BaseException:
+            self.socket.close()
+            raise
 
     def _handshake(self, parsed: object) -> None:
         key = base64.b64encode(os.urandom(16)).decode()
@@ -143,45 +160,217 @@ class WebSocketConnection:
             self.send(0x8)
         except OSError:
             pass
-        self.socket.close()
+        try:
+            self.socket.close()
+        except OSError:
+            pass
 
 
-def run_terminal(url: str, remote_command: str = "") -> int:
-    connection = WebSocketConnection(url)
+def _set_raw_input(stdin_fd: int, original: list[object]) -> None:
+    """Enable raw keyboard input without disabling terminal output newlines."""
+    mode = list(original)
+    mode[6] = list(original[6])
+    mode[0] &= ~(
+        termios.BRKINT
+        | termios.ICRNL
+        | termios.INPCK
+        | termios.ISTRIP
+        | termios.IXON
+    )
+    mode[2] &= ~(termios.CSIZE | termios.PARENB)
+    mode[2] |= termios.CS8
+    mode[3] &= ~(
+        termios.ECHO
+        | termios.ICANON
+        | termios.IEXTEN
+        | termios.ISIG
+    )
+    mode[6][termios.VMIN] = 1
+    mode[6][termios.VTIME] = 0
+    termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, mode)
+
+
+def _terminal_size(stdin_fd: int) -> os.terminal_size:
+    try:
+        return os.get_terminal_size(stdin_fd)
+    except OSError:
+        return shutil.get_terminal_size((120, 40))
+
+
+def _cancel_key_pressed(data: bytes) -> bool:
+    return b"\x1b" in data or b"q" in data.lower() or b"\x03" in data
+
+
+def _shell_prompt_visible(output: bytes) -> bool:
+    clean = ANSI_SEQUENCE.sub(b"", output).replace(b"\r", b"\n")
+    last_line = clean.rsplit(b"\n", 1)[-1].rstrip()
+    return bool(last_line) and len(last_line) <= 512 and last_line.endswith(
+        SHELL_PROMPT_ENDINGS
+    )
+
+
+def _connect_cancellable(
+    url: str | Callable[[], str],
+    stdin_fd: int | None,
+) -> WebSocketConnection | None:
+    if stdin_fd is None:
+        resolved_url = url() if callable(url) else url
+        return WebSocketConnection(resolved_url)
+
+    result: queue.Queue[
+        tuple[WebSocketConnection | None, BaseException | None]
+    ] = queue.Queue(maxsize=1)
+    cancelled = threading.Event()
+    result_lock = threading.Lock()
+
+    def connect() -> None:
+        connection: WebSocketConnection | None = None
+        error: BaseException | None = None
+        try:
+            resolved_url = url() if callable(url) else url
+            connection = WebSocketConnection(resolved_url)
+        except BaseException as exc:
+            error = exc
+        with result_lock:
+            if cancelled.is_set():
+                if connection is not None:
+                    connection.close()
+                return
+            result.put((connection, error))
+
+    threading.Thread(
+        target=connect,
+        name="jumpserver-connect",
+        daemon=True,
+    ).start()
+
+    while True:
+        try:
+            connection, error = result.get_nowait()
+        except queue.Empty:
+            ready, _, _ = select.select([stdin_fd], [], [], 0.1)
+            if stdin_fd not in ready:
+                continue
+            data = os.read(stdin_fd, 4096)
+            if data and not _cancel_key_pressed(data):
+                continue
+            with result_lock:
+                cancelled.set()
+                try:
+                    pending, _ = result.get_nowait()
+                except queue.Empty:
+                    pending = None
+                if pending is not None:
+                    pending.close()
+            return None
+        if error is not None:
+            raise error
+        if connection is None:
+            raise WebSocketError("WebSocket 连接未建立")
+        return connection
+
+
+def _send_terminal_size(
+    connection: WebSocketConnection,
+    terminal_id: str,
+    stdin_fd: int,
+    *,
+    initialize: bool,
+) -> os.terminal_size:
+    size = _terminal_size(stdin_fd)
+    data: dict[str, object] = {
+        "cols": size.columns,
+        "rows": size.lines,
+    }
+    if initialize:
+        data["code"] = ""
+    connection.send_json(
+        {
+            "id": terminal_id,
+            "type": "TERMINAL_INIT" if initialize else "TERMINAL_RESIZE",
+            "data": json.dumps(data),
+        }
+    )
+    return size
+
+
+def run_terminal(
+    url: str | Callable[[], str],
+    remote_command: str = "",
+) -> int:
     stdin_fd = sys.stdin.fileno()
     interactive = not remote_command and os.isatty(stdin_fd)
     original_terminal = None
+    connection: WebSocketConnection | None = None
     terminal_id = ""
+    terminal_size: os.terminal_size | None = None
+    terminal_started = False
+    remote_shell_ready = False
+    remote_output = b""
     command_sent = False
     exit_code = 0
+    end_message = ""
 
     if interactive:
         original_terminal = termios.tcgetattr(stdin_fd)
-        tty.setraw(stdin_fd)
 
     try:
-        while True:
+        if original_terminal is not None:
+            _set_raw_input(stdin_fd, original_terminal)
+            sys.stdout.write("\r正在连接 JumpServer（q/Esc 可取消）...")
+            sys.stdout.flush()
+        connection = _connect_cancellable(
+            url,
+            stdin_fd if interactive else None,
+        )
+        if connection is None:
+            exit_code = 130
+            end_message = "已取消连接"
+
+        while connection is not None:
             readers: list[object] = [connection.socket]
-            if interactive and terminal_id:
+            if interactive:
                 readers.append(stdin_fd)
-            ready, _, _ = select.select(readers, [], [], 1)
+            if interactive and terminal_id:
+                current_size = _terminal_size(stdin_fd)
+                if current_size != terminal_size:
+                    terminal_size = _send_terminal_size(
+                        connection,
+                        terminal_id,
+                        stdin_fd,
+                        initialize=False,
+                    )
+            ready, _, _ = select.select(readers, [], [], 0.2)
             if stdin_fd in ready:
                 data = os.read(stdin_fd, 4096)
                 if not data:
                     break
+                if not terminal_id or not remote_shell_ready:
+                    if _cancel_key_pressed(data):
+                        exit_code = 130
+                        end_message = "已取消连接"
+                        break
+                    if not terminal_id:
+                        continue
                 connection.send(0x2, data)
             if connection.socket not in ready:
                 continue
             try:
                 opcode, payload = connection.receive()
             except EOFError:
+                exit_code = 1
+                end_message = "JumpServer 连接已断开"
                 break
             if opcode == 0x8:
+                end_message = "JumpServer 会话已结束"
                 break
             if opcode == 0x9:
                 connection.send(0xA, payload)
                 continue
             if opcode == 0x2:
+                if interactive and not remote_shell_ready:
+                    remote_output = (remote_output + payload)[-8192:]
+                    remote_shell_ready = _shell_prompt_visible(remote_output)
                 sys.stdout.buffer.write(payload)
                 sys.stdout.buffer.flush()
                 continue
@@ -194,21 +383,38 @@ def run_terminal(url: str, remote_command: str = "") -> int:
             message_type = message.get("type")
             if message_type == "CONNECT":
                 terminal_id = str(message.get("id") or "")
-                size = shutil.get_terminal_size((120, 40))
-                init_data = json.dumps(
-                    {
-                        "cols": size.columns,
-                        "rows": size.lines,
-                        "code": "",
-                    }
-                )
-                connection.send_json(
-                    {
-                        "id": terminal_id,
-                        "type": "TERMINAL_INIT",
-                        "data": init_data,
-                    }
-                )
+                if not terminal_id:
+                    exit_code = 1
+                    end_message = "JumpServer 未返回终端会话 ID"
+                    break
+                if interactive:
+                    sys.stdout.write(
+                        "\r\x1b[2K连接目标服务器中（q/Esc 可取消）...\r\n"
+                    )
+                    sys.stdout.flush()
+                    terminal_started = True
+                    terminal_size = _send_terminal_size(
+                        connection,
+                        terminal_id,
+                        stdin_fd,
+                        initialize=True,
+                    )
+                else:
+                    size = shutil.get_terminal_size((120, 40))
+                    init_data = json.dumps(
+                        {
+                            "cols": size.columns,
+                            "rows": size.lines,
+                            "code": "",
+                        }
+                    )
+                    connection.send_json(
+                        {
+                            "id": terminal_id,
+                            "type": "TERMINAL_INIT",
+                            "data": init_data,
+                        }
+                    )
                 if remote_command and not command_sent:
                     connection.send(
                         0x2,
@@ -216,14 +422,25 @@ def run_terminal(url: str, remote_command: str = "") -> int:
                     )
                     command_sent = True
             elif message_type == "CLOSE":
+                end_message = "JumpServer 会话已结束"
                 break
             elif message_type == "TERMINAL_ERROR":
                 error = message.get("err") or message.get("data")
-                print(f"\nJumpServer：{error}", file=sys.stderr)
+                end_message = f"JumpServer：{error}"
                 exit_code = 1
                 break
+    except OSError as exc:
+        exit_code = 1
+        end_message = f"JumpServer 连接已断开：{exc}"
     finally:
         if original_terminal is not None:
             termios.tcsetattr(stdin_fd, termios.TCSADRAIN, original_terminal)
-        connection.close()
+        if connection is not None:
+            connection.close()
+        if interactive and not terminal_started:
+            sys.stdout.write("\r\x1b[2K")
+            sys.stdout.flush()
+    if interactive and end_message:
+        sys.stdout.write(f"\r\n{end_message}。\r\n")
+        sys.stdout.flush()
     return exit_code
