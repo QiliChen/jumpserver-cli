@@ -117,6 +117,8 @@ jms shell \
   --exec 'whoami; hostname'
 ```
 
+When stdout is not a TTY (e.g., scripts or AI agents), `shell --exec` automatically strips banners and ANSI escape sequences, preserves the real remote exit code, and applies default `--exec-timeout 45` and `--max-bytes 32768` safeguards. Pass `--raw` for the unstripped stream.
+
 Press `q`, `Esc`, or `Ctrl-C` to cancel while an interactive connection is
 being established, including while waiting for the target server's shell
 prompt. When the session ends, the interactive menu preserves the current
@@ -154,9 +156,25 @@ jms db-info \
   --application-name example-mysql \
   --reveal-secret \
   --compact
+
+# Run single or batched SQL statements using one in-memory temporary credential
+# (requires PyMySQL or mysql-connector-python)
+jms sql \
+  --application-name example-mysql \
+  --sql 'SELECT 1 AS ok' \
+  --compact
+
+jms sql \
+  --application-name example-mysql \
+  --query-file - \
+  --compact <<'EOF'
+[
+  {"name": "q1", "sql": "SELECT id, name FROM app_db.users WHERE id = %s LIMIT 20", "params": [1]}
+]
+EOF
 ```
 
-`db-info --reveal-secret` prints a temporary password. Do not send its output to logs.
+`db-info --reveal-secret` prints a temporary password. Do not send its output to logs. `jms sql` keeps credentials strictly in memory, caps rows at `--max-rows 200` by default, and redacts secrets from errors.
 
 ## Diagnostics
 

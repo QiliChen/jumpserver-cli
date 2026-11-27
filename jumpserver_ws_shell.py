@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import select
 import shutil
 import socket
@@ -14,13 +15,15 @@ import struct
 import sys
 import termios
 import threading
+import time
 from collections.abc import Callable
 from urllib.parse import urlparse
 
 
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+KEEPALIVE_INTERVAL_SECONDS = 25.0
 ANSI_SEQUENCE = re.compile(
-    rb"\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~])"
+    rb"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[()][0-9A-Za-z])"
 )
 SHELL_PROMPT_ENDINGS = (
     b"$",
@@ -116,6 +119,34 @@ class WebSocketConnection:
         del self._buffer[:size]
         return value
 
+    def has_buffered_frame(self) -> bool:
+        """Return whether the local receive buffer contains a full frame."""
+        if len(self._buffer) < 2:
+            return False
+        second = self._buffer[1]
+        length = second & 0x7F
+        header_size = 2
+        if length == 126:
+            if len(self._buffer) < 4:
+                return False
+            length = struct.unpack("!H", self._buffer[2:4])[0]
+            header_size = 4
+        elif length == 127:
+            if len(self._buffer) < 10:
+                return False
+            length = struct.unpack("!Q", self._buffer[2:10])[0]
+            header_size = 10
+        if second & 0x80:
+            header_size += 4
+        return len(self._buffer) >= header_size + length
+
+    def has_pending_input(self) -> bool:
+        """Return whether WebSocket input is buffered locally."""
+        if self.has_buffered_frame():
+            return True
+        pending = getattr(self.socket, "pending", None)
+        return bool(pending and pending())
+
     def receive(self) -> tuple[int, bytes]:
         first, second = self._read_exact(2)
         opcode = first & 0x0F
@@ -209,6 +240,96 @@ def _shell_prompt_visible(output: bytes) -> bool:
     )
 
 
+def build_wrapped_command(remote_command: str, token: str) -> str:
+    """Wrap remote_command with split sentinel markers so PTY echo cannot match them."""
+    return (
+        f"printf '\\n%s%s\\n' '__JMS_BEGIN_' '{token}__'\n"
+        f"(\n{remote_command}\n)\n"
+        f"__jms_rc=$?\n"
+        f"printf '\\n%s%s:%d\\n' '__JMS_END_' '{token}__' \"$__jms_rc\"\n"
+        "exit 0\n"
+    )
+
+
+def _utf8_head(data: bytes, limit: int) -> str:
+    if limit <= 0 or not data:
+        return ""
+    return data[:limit].decode("utf-8", errors="ignore")
+
+
+def _utf8_tail(data: bytes, limit: int) -> str:
+    if limit <= 0 or not data:
+        return ""
+    chunk = data[-limit:]
+    start = 0
+    while start < len(chunk) and (chunk[start] & 0xC0) == 0x80:
+        start += 1
+    return chunk[start:].decode("utf-8", errors="ignore")
+
+
+def extract_sentinel_output(
+    raw: bytes,
+    token: str,
+    *,
+    max_bytes: int = 32768,
+) -> tuple[str, int | None, bool]:
+    """Strip ANSI codes/PTY noise, slice sentinel markers, extract rc, and cap size."""
+    cleaned = (
+        ANSI_SEQUENCE.sub(b"", raw)
+        .decode("utf-8", errors="replace")
+        .replace("\r\n", "\n")
+        .replace("\r", "")
+    )
+    begin_marker = f"__JMS_BEGIN_{token}__"
+    end_pattern = re.compile(
+        rf"^__JMS_END_{re.escape(token)}__:(-?\d+)\s*$",
+        re.MULTILINE,
+    )
+    begin_idx = cleaned.find(begin_marker)
+    if begin_idx != -1:
+        after_begin = cleaned[begin_idx + len(begin_marker) :]
+        if after_begin.startswith("\n"):
+            after_begin = after_begin[1:]
+        end_match = end_pattern.search(after_begin)
+        if end_match is not None:
+            body = after_begin[: end_match.start()]
+            exit_code: int | None = int(end_match.group(1))
+        else:
+            body = after_begin
+            exit_code = None
+    else:
+        end_match = end_pattern.search(cleaned)
+        if end_match is not None:
+            body = cleaned[: end_match.start()]
+            exit_code = int(end_match.group(1))
+        else:
+            body = cleaned
+            exit_code = None
+
+    if body.endswith("\n"):
+        body = body[:-1]
+
+    truncated = False
+    if max_bytes > 0:
+        encoded = body.encode("utf-8")
+        if len(encoded) > max_bytes:
+            head_budget = max(1, (max_bytes * 55) // 100)
+            tail_budget = max(1, (max_bytes * 35) // 100)
+            head = _utf8_head(encoded, head_budget)
+            tail = _utf8_tail(encoded, tail_budget)
+            omitted = max(
+                0,
+                len(encoded) - len(head.encode("utf-8")) - len(tail.encode("utf-8")),
+            )
+            body = (
+                f"{head}\n"
+                f"... [truncated {omitted} bytes; pass --max-bytes 0 or --raw for full output] ...\n"
+                f"{tail}"
+            )
+            truncated = True
+    return body, exit_code, truncated
+
+
 def _connect_cancellable(
     url: str | Callable[[], str],
     stdin_fd: int | None,
@@ -297,9 +418,15 @@ def _send_terminal_size(
 def run_terminal(
     url: str | Callable[[], str],
     remote_command: str = "",
+    *,
+    clean_exec: bool | None = None,
+    exec_timeout: float = 45.0,
+    max_bytes: int = 32768,
 ) -> int:
     stdin_fd = sys.stdin.fileno()
     interactive = not remote_command and os.isatty(stdin_fd)
+    if clean_exec is None:
+        clean_exec = bool(remote_command and not sys.stdout.isatty())
     original_terminal = None
     connection: WebSocketConnection | None = None
     terminal_id = ""
@@ -307,9 +434,36 @@ def run_terminal(
     terminal_started = False
     remote_shell_ready = False
     remote_output = b""
+    captured_output = bytearray()
+    sentinel_token = secrets.token_hex(6) if (remote_command and clean_exec) else ""
+    end_marker_re = (
+        re.compile(rf"__JMS_END_{re.escape(sentinel_token)}__:-?\d+\r?\n".encode())
+        if sentinel_token
+        else None
+    )
     command_sent = False
+    connected_at: float | None = None
+    exec_deadline: float | None = None
     exit_code = 0
     end_message = ""
+    next_keepalive_at: float | None = None
+
+    def maybe_send_remote_command() -> None:
+        nonlocal command_sent
+        if (
+            command_sent
+            or not remote_command
+            or not terminal_id
+            or connection is None
+        ):
+            return
+        payload_text = (
+            build_wrapped_command(remote_command, sentinel_token)
+            if clean_exec
+            else f"{remote_command}\r\nexit\r\n"
+        )
+        connection.send(0x2, payload_text.encode())
+        command_sent = True
 
     if interactive:
         original_terminal = termios.tcgetattr(stdin_fd)
@@ -326,8 +480,39 @@ def run_terminal(
         if connection is None:
             exit_code = 130
             end_message = "已取消连接"
+        elif remote_command and exec_timeout > 0:
+            exec_deadline = time.monotonic() + exec_timeout
 
         while connection is not None:
+            now = time.monotonic()
+            if exec_deadline is not None and now >= exec_deadline:
+                exit_code = 124
+                end_message = f"remote command timed out after {exec_timeout:g}s"
+                break
+            if (
+                terminal_id
+                and remote_command
+                and not command_sent
+                and connected_at is not None
+            ):
+                prompt_wait_limit = (
+                    min(10.0, exec_timeout / 2) if exec_timeout > 0 else 10.0
+                )
+                if remote_shell_ready or now >= connected_at + prompt_wait_limit:
+                    maybe_send_remote_command()
+            if (
+                terminal_id
+                and next_keepalive_at is not None
+                and now >= next_keepalive_at
+            ):
+                connection.send_json(
+                    {
+                        "id": terminal_id,
+                        "type": "PING",
+                        "data": "",
+                    }
+                )
+                next_keepalive_at = now + KEEPALIVE_INTERVAL_SECONDS
             readers: list[object] = [connection.socket]
             if interactive:
                 readers.append(stdin_fd)
@@ -340,7 +525,13 @@ def run_terminal(
                         stdin_fd,
                         initialize=False,
                     )
-            ready, _, _ = select.select(readers, [], [], 0.2)
+            if connection.has_pending_input():
+                ready = [connection.socket]
+            else:
+                wait_timeout = 0.2
+                if exec_deadline is not None:
+                    wait_timeout = min(wait_timeout, max(0.05, exec_deadline - now))
+                ready, _, _ = select.select(readers, [], [], wait_timeout)
             if stdin_fd in ready:
                 data = os.read(stdin_fd, 4096)
                 if not data:
@@ -368,11 +559,24 @@ def run_terminal(
                 connection.send(0xA, payload)
                 continue
             if opcode == 0x2:
-                if interactive and not remote_shell_ready:
+                if not remote_shell_ready:
                     remote_output = (remote_output + payload)[-8192:]
                     remote_shell_ready = _shell_prompt_visible(remote_output)
-                sys.stdout.buffer.write(payload)
-                sys.stdout.buffer.flush()
+                    if remote_command and remote_shell_ready and terminal_id:
+                        maybe_send_remote_command()
+                if clean_exec:
+                    captured_output.extend(payload)
+                    if (
+                        command_sent
+                        and end_marker_re is not None
+                        and end_marker_re.search(
+                            ANSI_SEQUENCE.sub(b"", bytes(captured_output[-512:]))
+                        )
+                    ):
+                        break
+                else:
+                    sys.stdout.buffer.write(payload)
+                    sys.stdout.buffer.flush()
                 continue
             if opcode != 0x1:
                 continue
@@ -387,6 +591,9 @@ def run_terminal(
                     exit_code = 1
                     end_message = "JumpServer 未返回终端会话 ID"
                     break
+                connected_at = time.monotonic()
+                if exec_timeout > 0 and remote_command:
+                    exec_deadline = connected_at + exec_timeout
                 if interactive:
                     sys.stdout.write(
                         "\r\x1b[2K连接目标服务器中（q/Esc 可取消）...\r\n"
@@ -415,12 +622,11 @@ def run_terminal(
                             "data": init_data,
                         }
                     )
-                if remote_command and not command_sent:
-                    connection.send(
-                        0x2,
-                        f"{remote_command}\r\nexit\r\n".encode(),
-                    )
-                    command_sent = True
+                if remote_command and remote_shell_ready:
+                    maybe_send_remote_command()
+                next_keepalive_at = (
+                    time.monotonic() + KEEPALIVE_INTERVAL_SECONDS
+                )
             elif message_type == "CLOSE":
                 end_message = "JumpServer 会话已结束"
                 break
@@ -440,6 +646,25 @@ def run_terminal(
         if interactive and not terminal_started:
             sys.stdout.write("\r\x1b[2K")
             sys.stdout.flush()
+    if clean_exec and remote_command:
+        cleaned_text, parsed_rc, _ = extract_sentinel_output(
+            bytes(captured_output),
+            sentinel_token,
+            max_bytes=max_bytes,
+        )
+        if cleaned_text:
+            output_text = cleaned_text if cleaned_text.endswith("\n") else f"{cleaned_text}\n"
+            sys.stdout.write(output_text)
+            sys.stdout.flush()
+        if exit_code == 124:
+            sys.stderr.write(f"[jms] {end_message}\n")
+            sys.stderr.flush()
+        elif exit_code == 0:
+            exit_code = parsed_rc if parsed_rc is not None else 1
+        return exit_code
+    if not interactive and exit_code == 124 and end_message:
+        sys.stderr.write(f"[jms] {end_message}\n")
+        sys.stderr.flush()
     if interactive and end_message:
         sys.stdout.write(f"\r\n{end_message}。\r\n")
         sys.stdout.flush()

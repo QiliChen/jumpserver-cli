@@ -13,7 +13,8 @@ import shlex
 import shutil
 import socket
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time as dt_time
+from decimal import Decimal
 from email.utils import format_datetime
 from pathlib import Path
 from typing import Any
@@ -664,6 +665,331 @@ def database_summary(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+SQL_LINK_ERROR_CODES = {1044, 1045, 2003, 2006, 2013, 2014, 2055}
+
+
+def load_sql_statements(
+    sql_text: str,
+    query_file: str,
+) -> list[dict[str, Any]]:
+    statements: list[dict[str, Any]] = []
+    inline_sql = sql_text.strip()
+    file_arg = query_file.strip()
+    if not inline_sql and not file_arg:
+        raise JumpServerError("sql 子命令需要传入 --sql 或 --query-file")
+    if inline_sql:
+        statements.append({"name": "q1", "sql": inline_sql, "params": None})
+    if file_arg:
+        try:
+            raw = (
+                sys.stdin.read()
+                if file_arg == "-"
+                else Path(file_arg).expanduser().read_text(encoding="utf-8")
+            )
+        except OSError as exc:
+            raise JumpServerError(f"无法读取 SQL 文件 {file_arg}：{exc}") from exc
+        if not raw.strip():
+            raise JumpServerError("SQL 查询输入为空")
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise JumpServerError(f"SQL 查询 JSON 解析失败：{exc}") from exc
+        if isinstance(payload, dict):
+            items = [payload]
+        elif isinstance(payload, list) and payload:
+            items = payload
+        else:
+            raise JumpServerError("--query-file 必须是非空 JSON 数组或对象")
+        start_index = len(statements) + 1
+        for offset, item in enumerate(items):
+            idx = start_index + offset
+            if not isinstance(item, dict) or not str(item.get("sql") or "").strip():
+                raise JumpServerError(f"第 {offset + 1} 条语句缺少非空 sql 字段")
+            params = item.get("params")
+            if params is not None and not isinstance(params, (list, tuple, dict)):
+                raise JumpServerError(
+                    f"第 {offset + 1} 条语句的 params 必须是数组或对象"
+                )
+            statements.append(
+                {
+                    "name": str(item.get("name") or f"q{idx}"),
+                    "sql": str(item["sql"]).strip(),
+                    "params": list(params) if isinstance(params, tuple) else params,
+                }
+            )
+    return statements
+
+
+def redact_secret(text: str, secrets_list: list[str]) -> str:
+    result = text
+    for secret in secrets_list:
+        if secret and secret in result:
+            result = result.replace(secret, "[REDACTED]")
+    return result
+
+
+def json_safe_value(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (datetime, date, dt_time)):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, set):
+        return [json_safe_value(item) for item in value]
+    if isinstance(value, (list, tuple)):
+        return [json_safe_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): json_safe_value(v) for k, v in value.items()}
+    return value
+
+
+def _sql_link_failed(exc: BaseException) -> bool:
+    args = getattr(exc, "args", ())
+    if args and isinstance(args[0], int) and args[0] in SQL_LINK_ERROR_CODES:
+        return True
+    text = str(exc).lower()
+    return any(
+        part in text
+        for part in (
+            "access denied",
+            "lost connection",
+            "server has gone away",
+            "can't connect",
+            "cannot connect",
+            "connection reset",
+        )
+    )
+
+
+def connect_mysql_driver(
+    *,
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    database: str | None,
+    timeout: int,
+) -> tuple[str, Any]:
+    timeout_sec = max(1, int(timeout))
+    try:
+        import pymysql  # type: ignore
+
+        conn = pymysql.connect(
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            database=database or None,
+            charset="utf8mb4",
+            connect_timeout=timeout_sec,
+            read_timeout=max(timeout_sec, 30),
+            write_timeout=max(timeout_sec, 30),
+            autocommit=True,
+            cursorclass=pymysql.cursors.DictCursor,
+        )
+        return "pymysql", conn
+    except ImportError:
+        pass
+    try:
+        import mysql.connector  # type: ignore
+
+        conn = mysql.connector.connect(
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            database=database or None,
+            connection_timeout=timeout_sec,
+            autocommit=True,
+            charset="utf8mb4",
+            use_pure=True,
+        )
+        return "mysql.connector", conn
+    except ImportError as exc:
+        raise JumpServerError(
+            "未安装 MySQL Python 驱动，请安装 PyMySQL（pip install PyMySQL）"
+        ) from exc
+
+
+def _execute_sql_item(
+    driver_name: str,
+    connection: Any,
+    sql: str,
+    params: Any,
+    *,
+    max_rows: int,
+) -> dict[str, Any]:
+    if driver_name == "pymysql":
+        cursor = connection.cursor()
+    else:
+        cursor = connection.cursor(dictionary=True)
+    try:
+        if params is None:
+            cursor.execute(sql)
+        else:
+            cursor.execute(sql, params)
+        if cursor.description is None:
+            return {"affected_rows": cursor.rowcount}
+        columns = [str(col[0]) for col in cursor.description]
+        if max_rows > 0:
+            fetched = list(cursor.fetchmany(max_rows + 1))
+            truncated = len(fetched) > max_rows
+            rows = fetched[:max_rows]
+        else:
+            rows = list(cursor.fetchall())
+            truncated = False
+        safe_rows = [json_safe_value(dict(row)) for row in rows]
+        payload: dict[str, Any] = {
+            "columns": columns,
+            "row_count": len(safe_rows),
+            "rows": safe_rows,
+        }
+        if truncated:
+            payload["truncated"] = True
+            payload["max_rows"] = max_rows
+        return payload
+    finally:
+        cursor.close()
+
+
+def run_sql_batch(
+    client: JumpServerClient,
+    env: dict[str, str],
+    *,
+    application_id: str,
+    application_name: str,
+    system_user_id: str,
+    database_override: str,
+    statements: list[dict[str, Any]],
+    max_rows: int,
+    sql_timeout: int,
+) -> tuple[dict[str, Any], int]:
+    application = resolve_named_item(
+        client.database_applications(),
+        resource_id=application_id,
+        resource_name=application_name,
+        name_field="name",
+        description="数据库",
+    )
+    app_id = str(application.get("id") or "")
+    system_user = resolve_system_user(
+        client.application_system_users(app_id),
+        system_user_id,
+        description="数据库",
+    )
+    parsed = urlparse(client.base_url)
+    proxy_host = (
+        setting(env, "JUMPSERVER_MYSQL_HOST")
+        or parsed.hostname
+        or ""
+    )
+    port_raw = setting(env, "JUMPSERVER_MYSQL_PORT", "33060")
+    try:
+        proxy_port = int(port_raw)
+    except ValueError as exc:
+        raise JumpServerError("JUMPSERVER_MYSQL_PORT 必须是数字") from exc
+
+    info = database_summary(application)
+    effective_db = database_override.strip() or str(info.get("database") or "")
+    sys_user_id = str(system_user.get("id") or "")
+    secrets_seen: list[str] = []
+    credential_refreshed = False
+    expires_in = 0
+    driver_name = ""
+    connection: Any = None
+
+    def open_db_connection() -> None:
+        nonlocal connection, driver_name, expires_in
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+            connection = None
+        token = client.create_connection_token(
+            sys_user_id,
+            application_id=app_id,
+        )
+        secret = str(token.get("secret") or "")
+        if secret:
+            secrets_seen.append(secret)
+        expires_in = int(token.get("expire_time") or 0)
+        try:
+            driver_name, connection = connect_mysql_driver(
+                host=proxy_host,
+                port=proxy_port,
+                user=str(token["id"]),
+                password=secret,
+                database=effective_db or None,
+                timeout=sql_timeout,
+            )
+        except JumpServerError:
+            raise
+        except Exception as exc:
+            raise JumpServerError(
+                redact_secret(f"连接数据库失败：{exc}", secrets_seen)
+            ) from None
+
+    results: list[dict[str, Any]] = []
+    any_error = False
+    try:
+        open_db_connection()
+        for item in statements:
+            stmt_name = item["name"]
+            sql = item["sql"]
+            params = item["params"]
+            try:
+                outcome = _execute_sql_item(
+                    driver_name,
+                    connection,
+                    sql,
+                    params,
+                    max_rows=max_rows,
+                )
+                results.append({"name": stmt_name, "ok": True, **outcome})
+            except Exception as exc:
+                if not credential_refreshed and _sql_link_failed(exc):
+                    credential_refreshed = True
+                    try:
+                        open_db_connection()
+                        outcome = _execute_sql_item(
+                            driver_name,
+                            connection,
+                            sql,
+                            params,
+                            max_rows=max_rows,
+                        )
+                        results.append({"name": stmt_name, "ok": True, **outcome})
+                        continue
+                    except Exception as retry_exc:
+                        exc = retry_exc
+                any_error = True
+                results.append(
+                    {
+                        "name": stmt_name,
+                        "ok": False,
+                        "error": redact_secret(str(exc), secrets_seen),
+                    }
+                )
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+        secrets_seen.clear()
+
+    payload = {
+        "application": info.get("name"),
+        "database": effective_db or None,
+        "expires_in_seconds": expires_in,
+        "credential_refreshed": credential_refreshed,
+        "statements": results,
+    }
+    return payload, (1 if any_error else 0)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="使用长期 JumpServer API Key 连接授权资产"
@@ -679,6 +1005,7 @@ def main() -> None:
             "accounts",
             "databases",
             "db-info",
+            "sql",
             "url",
             "shell",
         ),
@@ -693,7 +1020,7 @@ def main() -> None:
     parser.add_argument("--asset-id", default="")
     parser.add_argument("--asset-name", default="")
     parser.add_argument("--application-id", default="")
-    parser.add_argument("--application-name", default="")
+    parser.add_argument("--application-name", "--application", dest="application_name", default="")
     parser.add_argument("--system-user-id", default="")
     parser.add_argument(
         "--reveal-secret",
@@ -711,11 +1038,56 @@ def main() -> None:
         default="",
         help="连接后执行命令并退出；不传则进入交互式 Shell",
     )
+    parser.add_argument(
+        "--raw",
+        action="store_true",
+        help="配合 shell --exec 使用，禁用 sentinel 清洗与截断，直出原始终端流",
+    )
+    parser.add_argument(
+        "--exec-timeout",
+        type=float,
+        default=45.0,
+        help="shell --exec 超时秒数（默认 45，0 表示不限制）",
+    )
+    parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=32768,
+        help="shell --exec 非交互清洗模式的最大输出字节数（默认 32768，0 表示不限制）",
+    )
+    parser.add_argument(
+        "--sql",
+        default="",
+        help="sql 子命令执行的单条 SQL 语句",
+    )
+    parser.add_argument(
+        "--query-file",
+        default="",
+        help="sql 子命令读取的 JSON 查询文件（或 - 表示 stdin）",
+    )
+    parser.add_argument(
+        "--database",
+        default="",
+        help="sql 子命令覆盖默认连接库名",
+    )
+    parser.add_argument(
+        "--max-rows",
+        type=int,
+        default=200,
+        help="sql 子命令每条查询最大返回行数（默认 200，0 表示不限制）",
+    )
+    parser.add_argument(
+        "--sql-timeout",
+        type=int,
+        default=15,
+        help="sql 子命令连接超时秒数（默认 15）",
+    )
     args = parser.parse_args()
     machine_command = args.command in {
         "assets",
         "databases",
         "db-info",
+        "sql",
     }
 
     try:
@@ -834,6 +1206,21 @@ def main() -> None:
                 compact=args.compact,
             )
             return
+        if args.command == "sql":
+            statements = load_sql_statements(args.sql, args.query_file)
+            payload, sql_exit = run_sql_batch(
+                client,
+                env,
+                application_id=args.application_id.strip(),
+                application_name=args.application_name.strip(),
+                system_user_id=args.system_user_id.strip(),
+                database_override=args.database,
+                statements=statements,
+                max_rows=args.max_rows,
+                sql_timeout=args.sql_timeout,
+            )
+            emit_json(payload, ok=(sql_exit == 0), compact=args.compact)
+            raise SystemExit(sql_exit)
         if args.asset_name.strip():
             asset = resolve_named_item(
                 client.assets(),
@@ -883,7 +1270,13 @@ def main() -> None:
                 )
 
             raise SystemExit(
-                run_terminal(create_websocket_url, args.remote_command)
+                run_terminal(
+                    create_websocket_url,
+                    args.remote_command,
+                    clean_exec=False if args.raw else None,
+                    exec_timeout=args.exec_timeout,
+                    max_bytes=args.max_bytes,
+                )
             )
         url, token = client.connection_url(
             asset_id,

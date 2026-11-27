@@ -117,6 +117,8 @@ jms shell \
   --exec 'whoami; hostname'
 ```
 
+非交互管道（如脚本或 AI Agent 调用）下，`shell --exec` 会自动剥离终端横幅与 ANSI 转义码、透传远端命令真实退出码，并默认施加 45s 超时（`--exec-timeout`）与 32KB 输出上限（`--max-bytes`）。如需原始终端流，可传入 `--raw`。
+
 交互连接建立期间（包括等待目标服务器出现 Shell 提示符）可按 `q`、
 `Esc` 或 `Ctrl-C` 取消。会话结束后，交互菜单会保留当前终端内容，
 确认后再返回主菜单。
@@ -153,9 +155,24 @@ jms db-info \
   --application-name example-mysql \
   --reveal-secret \
   --compact
+
+# 复用单次临时凭证执行单条或批量 SQL（需 PyMySQL 或 mysql-connector-python）
+jms sql \
+  --application-name example-mysql \
+  --sql 'SELECT 1 AS ok' \
+  --compact
+
+jms sql \
+  --application-name example-mysql \
+  --query-file - \
+  --compact <<'EOF'
+[
+  {"name": "q1", "sql": "SELECT id, name FROM app_db.users WHERE id = %s LIMIT 20", "params": [1]}
+]
+EOF
 ```
 
-`db-info --reveal-secret` 会输出临时密码，请勿将输出写入日志。
+`db-info --reveal-secret` 会输出临时密码，请勿将输出写入日志。`jms sql` 仅在内存中申请凭证并默认限制每条最多返回 200 行（`--max-rows`），错误消息自动脱敏。
 
 ## 环境检查
 
