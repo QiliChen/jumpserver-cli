@@ -241,14 +241,29 @@ def _shell_prompt_visible(output: bytes) -> bool:
 
 
 def build_wrapped_command(remote_command: str, token: str) -> str:
-    """Wrap remote_command with split sentinel markers so PTY echo cannot match them."""
-    return (
-        f"printf '\\n%s%s\\n' '__JMS_BEGIN_' '{token}__'\n"
-        f"(\n{remote_command}\n)\n"
-        f"__jms_rc=$?\n"
-        f"printf '\\n%s%s:%d\\n' '__JMS_END_' '{token}__' \"$__jms_rc\"\n"
-        "exit 0\n"
+    """Wrap remote_command in base64 + single-line sentinel execution so PTY echo never leaks into output."""
+    encoded = base64.b64encode(remote_command.encode("utf-8")).decode("ascii")
+    if len(encoded) <= 2400:
+        return (
+            f"stty -echo 2>/dev/null; "
+            f"printf '\\n%s%s\\n' '__JMS_BEGIN_' '{token}__'; "
+            f"\"${{SHELL:-/bin/sh}}\" -c -- \"$(printf '%s' '{encoded}' | base64 -d)\"; "
+            f"__jms_rc=$?; "
+            f"printf '\\n%s%s:%d\\n' '__JMS_END_' '{token}__' \"$__jms_rc\"; "
+            f"exit 0\n"
+        )
+    chunks = [encoded[i : i + 1500] for i in range(0, len(encoded), 1500)]
+    lines = ["stty -echo 2>/dev/null", "__jms_b64=''"]
+    for chunk in chunks:
+        lines.append(f"__jms_b64=\"${{__jms_b64}}{chunk}\"")
+    lines.append(
+        f"printf '\\n%s%s\\n' '__JMS_BEGIN_' '{token}__'; "
+        f"\"${{SHELL:-/bin/sh}}\" -c -- \"$(printf '%s' \"$__jms_b64\" | base64 -d)\"; "
+        f"__jms_rc=$?; "
+        f"printf '\\n%s%s:%d\\n' '__JMS_END_' '{token}__' \"$__jms_rc\"; "
+        f"exit 0"
     )
+    return "\n".join(lines) + "\n"
 
 
 def _utf8_head(data: bytes, limit: int) -> str:
