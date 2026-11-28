@@ -117,7 +117,7 @@ jms shell \
   --exec 'whoami; hostname'
 ```
 
-When stdout is not a TTY (e.g., scripts or AI agents), `shell --exec` automatically strips banners and ANSI escape sequences, preserves the real remote exit code, and applies default `--exec-timeout 45` and `--max-bytes 32768` safeguards. Pass `--raw` for the unstripped stream.
+By default, `shell --exec` runs in clean mode: stripping banners and ANSI escape sequences, preserving the real remote exit code, and applying `--exec-timeout 45` and `--max-bytes 32768` safeguards. Pass `--raw` for the unstripped PTY stream.
 
 Press `q`, `Esc`, or `Ctrl-C` to cancel while an interactive connection is
 being established, including while waiting for the target server's shell

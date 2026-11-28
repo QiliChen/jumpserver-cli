@@ -250,7 +250,7 @@ def build_wrapped_command(remote_command: str, token: str) -> str:
             f"\"${{SHELL:-/bin/sh}}\" -c -- \"$(printf '%s' '{encoded}' | base64 -d)\"; "
             f"__jms_rc=$?; "
             f"printf '\\n%s%s:%d\\n' '__JMS_END_' '{token}__' \"$__jms_rc\"; "
-            f"exit 0\n"
+            f"sleep 0.2 2>/dev/null; exit 0\n"
         )
     chunks = [encoded[i : i + 1500] for i in range(0, len(encoded), 1500)]
     lines = ["stty -echo 2>/dev/null", "__jms_b64=''"]
@@ -261,7 +261,7 @@ def build_wrapped_command(remote_command: str, token: str) -> str:
         f"\"${{SHELL:-/bin/sh}}\" -c -- \"$(printf '%s' \"$__jms_b64\" | base64 -d)\"; "
         f"__jms_rc=$?; "
         f"printf '\\n%s%s:%d\\n' '__JMS_END_' '{token}__' \"$__jms_rc\"; "
-        f"exit 0"
+        f"sleep 0.2 2>/dev/null; exit 0"
     )
     return "\n".join(lines) + "\n"
 
@@ -441,7 +441,7 @@ def run_terminal(
     stdin_fd = sys.stdin.fileno()
     interactive = not remote_command and os.isatty(stdin_fd)
     if clean_exec is None:
-        clean_exec = bool(remote_command and not sys.stdout.isatty())
+        clean_exec = bool(remote_command)
     original_terminal = None
     connection: WebSocketConnection | None = None
     terminal_id = ""
@@ -674,8 +674,10 @@ def run_terminal(
         if exit_code == 124:
             sys.stderr.write(f"[jms] {end_message}\n")
             sys.stderr.flush()
+        elif parsed_rc is not None:
+            exit_code = parsed_rc
         elif exit_code == 0:
-            exit_code = parsed_rc if parsed_rc is not None else 1
+            exit_code = 1
         return exit_code
     if not interactive and exit_code == 124 and end_message:
         sys.stderr.write(f"[jms] {end_message}\n")

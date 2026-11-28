@@ -117,7 +117,7 @@ jms shell \
   --exec 'whoami; hostname'
 ```
 
-非交互管道（如脚本或 AI Agent 调用）下，`shell --exec` 会自动剥离终端横幅与 ANSI 转义码、透传远端命令真实退出码，并默认施加 45s 超时（`--exec-timeout`）与 32KB 输出上限（`--max-bytes`）。如需原始终端流，可传入 `--raw`。
+默认情况下，`shell --exec` 会自动剥离终端横幅与 ANSI 转义码、透传远端命令真实退出码，并施加 45s 超时（`--exec-timeout`）与 32KB 输出上限（`--max-bytes`）。如需保留原始 PTY 终端流，可传入 `--raw`。
 
 交互连接建立期间（包括等待目标服务器出现 Shell 提示符）可按 `q`、
 `Esc` 或 `Ctrl-C` 取消。会话结束后，交互菜单会保留当前终端内容，
